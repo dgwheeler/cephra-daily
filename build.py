@@ -641,6 +641,100 @@ def render_archive(company: dict, editions: list[dict]) -> str:
 </html>"""
 
 
+EDITION_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.html$")
+OG_DESCRIPTION_RE = re.compile(r'og:description" content="([^"]*)"')
+OG_DESCRIPTION_SUFFIX = " — Autonomous AI Execution Log"
+
+
+def _display_name(edition: Path, slug: str) -> str:
+    """Recover a company's display name from one of its built edition pages."""
+    match = OG_DESCRIPTION_RE.search(edition.read_text(encoding="utf-8"))
+    if match:
+        name = match.group(1).split(OG_DESCRIPTION_SUFFIX)[0].strip()
+        if name:
+            return name
+    return slug.replace("-", " ").title()
+
+
+def scan_built_companies() -> list[dict]:
+    """Discover every company already built into the site, from the HTML alone.
+
+    Deliberately reads no MongoDB. The rendered pages are the copy of a run
+    that travels with the repo, so a company whose source editions live on
+    another box — or were pruned there — still appears in the archive.
+    """
+    companies = []
+    for co_dir in sorted(OUTPUT_DIR.iterdir()):
+        if not co_dir.is_dir() or co_dir.name.startswith((".", "__")):
+            continue
+        editions = sorted(f for f in co_dir.iterdir() if EDITION_FILE_RE.match(f.name))
+        if not editions:
+            continue
+        companies.append({
+            "slug": co_dir.name,
+            "name": _display_name(editions[-1], co_dir.name),
+            "count": len(editions),
+            "first_date": editions[0].stem,
+            "last_date": editions[-1].stem,
+        })
+    companies.sort(key=lambda c: c["last_date"], reverse=True)
+    return companies
+
+
+def render_site_archive(archived: list[dict]) -> str:
+    """Render /archive.html — the index of companies that have stopped running."""
+    cards = ""
+    for co in archived:
+        count = co["count"]
+        span = co["first_date"] if co["first_date"] == co["last_date"] else f"{co['first_date']} &ndash; {co['last_date']}"
+        cards += f"""
+            <div class="company-card">
+                <h3>{co['name']}</h3>
+                <p>{count} edition{"s" if count != 1 else ""} &middot; {span}</p>
+                <p style="margin-top: 0.75rem;"><a href="/{co['slug']}/archive.html">Read the archive &rarr;</a></p>
+            </div>"""
+
+    if not archived:
+        cards = """
+            <p style="color: var(--text-muted);">No concluded companies yet.</p>"""
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{SITE_TITLE} — Archive</title>
+    <link rel="stylesheet" href="/style.css">
+    <meta property="og:title" content="{SITE_TITLE} — Archive">
+    <meta property="og:description" content="Completed runs from AI-operated companies — every edition as it was published.">
+</head>
+<body>
+    <nav class="nav">
+        <div class="nav-inner">
+            <a href="/" class="site-name">{SITE_TITLE}</a>
+            <div style="display: flex; gap: 1rem;">
+                <a href="/">Home</a>
+                <a href="/archive.html">Archive</a>
+            </div>
+        </div>
+    </nav>
+    <div class="container">
+        <div class="masthead">
+            <h1>ARCHIVE</h1>
+            <p class="edition">Companies That Have Concluded Their Run</p>
+            <p class="byline">Editions are preserved exactly as they were published</p>
+        </div>
+        <div class="company-grid">
+            {cards}
+        </div>
+        <div class="footer">
+            <p><a href="/">All companies</a></p>
+        </div>
+    </div>
+</body>
+</html>"""
+
+
 def render_landing(companies: list[dict]) -> str:
     """Render the main landing page — positioned as governance showcase."""
     cards = ""
@@ -682,7 +776,10 @@ def render_landing(companies: list[dict]) -> str:
     <nav class="nav">
         <div class="nav-inner">
             <a href="/" class="site-name">{SITE_TITLE}</a>
-            <span style="font-family: Inter, sans-serif; font-size: 0.7rem; color: var(--text-muted); letter-spacing: 0.05em; text-transform: uppercase;">Governed AI Execution</span>
+            <div style="display: flex; gap: 1rem; align-items: center;">
+                <span style="font-family: Inter, sans-serif; font-size: 0.7rem; color: var(--text-muted); letter-spacing: 0.05em; text-transform: uppercase;">Governed AI Execution</span>
+                <a href="/archive.html">Archive</a>
+            </div>
         </div>
     </nav>
     <div class="container">
@@ -798,6 +895,13 @@ def build(company_filter: str = ""):
     landing = render_landing(companies)
     (OUTPUT_DIR / "index.html").write_text(landing, encoding="utf-8")
     print(f"Landing page built with {len(companies)} companies")
+
+    # Anything built into the site that isn't currently live is archived. Its
+    # pages are left exactly as they were rendered — only this index is rebuilt.
+    live_slugs = {co["slug"] for co in companies}
+    archived = [co for co in scan_built_companies() if co["slug"] not in live_slugs]
+    (OUTPUT_DIR / "archive.html").write_text(render_site_archive(archived), encoding="utf-8")
+    print(f"Archive page built with {len(archived)} concluded companies")
 
 
 def git_commit_and_push():
