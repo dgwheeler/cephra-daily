@@ -932,11 +932,74 @@ def git_commit_and_push():
         print(f"Failed to commit/push: {e}")
 
 
+# The live site (newsfeed.cephra.ai) is a Cloudflare Pages project that is not
+# connected to the GitHub repo, so a git push alone never reaches it.
+PAGES_PROJECT = "cephra-daily"
+PAGES_BRANCH = "main"
+SITE_FILE_SUFFIXES = {".html", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico"}
+
+
+def _ignore_non_site_files(directory: str, names: list[str]) -> list[str]:
+    """copytree filter: keep only public site files, so build.py, tests, caches
+    and dot-directories (.git, .claude, .wrangler) are never uploaded."""
+    ignored = []
+    for name in names:
+        path = Path(directory) / name
+        if name.startswith(".") or name == "__pycache__":
+            ignored.append(name)
+        elif path.is_file() and path.suffix.lower() not in SITE_FILE_SUFFIXES:
+            ignored.append(name)
+    return ignored
+
+
+def stage_site(dest: Path) -> Path:
+    """Copy the public site files from OUTPUT_DIR into dest."""
+    import shutil
+    shutil.copytree(OUTPUT_DIR, dest, ignore=_ignore_non_site_files, dirs_exist_ok=True)
+    return dest
+
+
+def deploy_to_cloudflare() -> bool:
+    """Upload the built site to Cloudflare Pages. Returns True on success.
+
+    Needs wrangler to be authenticated on this machine (`npx wrangler login`,
+    or CLOUDFLARE_API_TOKEN in the environment). A failure is reported, never
+    raised, so a build is not lost because the upload failed.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    npx = shutil.which("npx") or "/opt/homebrew/bin/npx"
+    try:
+        with tempfile.TemporaryDirectory(prefix="cephra-daily-site-") as tmp:
+            site_dir = stage_site(Path(tmp) / "site")
+            subprocess.run(
+                [
+                    npx, "--yes", "wrangler", "pages", "deploy", str(site_dir),
+                    "--project-name", PAGES_PROJECT,
+                    "--branch", PAGES_BRANCH,
+                    "--commit-dirty=true",
+                ],
+                cwd=tmp, check=True,
+            )
+        print(f"Deployed to Cloudflare Pages project '{PAGES_PROJECT}'")
+        return True
+    except subprocess.CalledProcessError as e:
+        print(f"Cloudflare Pages deploy failed: {e}")
+    except Exception as e:
+        print(f"Cloudflare Pages deploy failed: {e}")
+    return False
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Build Cephra Signal static site")
     parser.add_argument("--company", default="", help="Filter to one company slug")
-    parser.add_argument("--no-push", action="store_true", help="Skip git commit and push")
+    parser.add_argument("--no-push", action="store_true", help="Skip git commit, push and Cloudflare deploy")
+    parser.add_argument("--no-deploy", action="store_true", help="Skip the Cloudflare Pages deploy")
     args = parser.parse_args()
     build(args.company)
     if not args.no_push:
         git_commit_and_push()
+        if not args.no_deploy:
+            deploy_to_cloudflare()
